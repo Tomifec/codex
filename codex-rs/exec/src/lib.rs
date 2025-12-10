@@ -49,6 +49,7 @@ use tracing::debug;
 use tracing::error;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::prelude::*;
 
 use crate::cli::Command as ExecCommand;
@@ -222,13 +223,21 @@ pub async fn run_main(cli: Cli, codex_linux_sandbox_exe: Option<PathBuf>) -> any
     };
 
     if let Some(provider) = otel.as_ref() {
-        let otel_layer = OpenTelemetryTracingBridge::new(&provider.logger).with_filter(
-            tracing_subscriber::filter::filter_fn(codex_core::otel_init::codex_export_filter),
-        );
+        let otel_log_layer = provider.logger.as_ref().map(|logger| {
+            OpenTelemetryTracingBridge::new(logger).with_filter(
+                tracing_subscriber::filter::filter_fn(codex_core::otel_init::codex_export_filter),
+            )
+        });
+        let otel_trace_layer = provider.tracer.as_ref().map(|tracer| {
+            tracing_opentelemetry::layer()
+                .with_tracer(tracer.clone())
+                .with_filter(LevelFilter::INFO)
+        });
 
         let _ = tracing_subscriber::registry()
             .with(fmt_layer)
-            .with(otel_layer)
+            .with(otel_trace_layer)
+            .with(otel_log_layer)
             .try_init();
     } else {
         let _ = tracing_subscriber::registry().with(fmt_layer).try_init();

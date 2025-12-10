@@ -4,6 +4,9 @@ pub mod otel_event_manager;
 #[cfg(feature = "otel")]
 pub mod otel_provider;
 
+#[cfg(feature = "otel")]
+pub mod otel_trace_manager;
+
 #[cfg(not(feature = "otel"))]
 mod imp {
     use reqwest::header::HeaderMap;

@@ -59,9 +59,13 @@ use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use tracing::debug;
 use tracing::error;
+use tracing::field;
 use tracing::info;
+use tracing::info_span;
+use tracing::instrument;
 use tracing::warn;
 
 use crate::ModelProviderInfo;
@@ -138,6 +142,7 @@ use crate::util::backoff;
 use codex_async_utils::OrCancelExt;
 use codex_execpolicy::Policy as ExecPolicy;
 use codex_otel::otel_event_manager::OtelEventManager;
+use codex_otel::otel_trace_manager::OtelTraceManager;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseInputItem;
@@ -597,6 +602,11 @@ impl Session {
             terminal::user_agent(),
         );
 
+        let otel_trace_manager = OtelTraceManager::new(
+            conversation_id,
+            session_configuration.session_source.clone(),
+        );
+
         otel_event_manager.conversation_starts(
             config.model_provider.name.as_str(),
             config.model_reasoning_effort,
@@ -628,6 +638,7 @@ impl Session {
             user_shell: Arc::new(default_shell),
             show_raw_agent_reasoning: config.show_raw_agent_reasoning,
             auth_manager: Arc::clone(&auth_manager),
+            otel_trace_manager,
             otel_event_manager,
             models_manager: Arc::clone(&models_manager),
             tool_approvals: Mutex::new(ApprovalStore::default()),
@@ -764,15 +775,15 @@ impl Session {
                             "resuming session with different model: previous={prev}, current={curr}"
                         );
                         self.send_event(
-                                &turn_context,
-                                EventMsg::Warning(WarningEvent {
-                                    message: format!(
-                                        "This session was recorded with model `{prev}` but is resuming with `{curr}`. \
+                            &turn_context,
+                            EventMsg::Warning(WarningEvent {
+                                message: format!(
+                                    "This session was recorded with model `{prev}` but is resuming with `{curr}`. \
                          Consider switching back to `{prev}` as it may affect Codex performance."
-                                    ),
-                                }),
-                            )
-                                .await;
+                                ),
+                            }),
+                        )
+                            .await;
                     }
                 }
 
@@ -2192,6 +2203,14 @@ pub(crate) async fn run_task(
     last_agent_message
 }
 
+#[instrument(
+    skip_all,
+    fields(
+        turn_id = %turn_context.sub_id,
+        model = %turn_context.client.get_model(),
+        cwd = %turn_context.cwd.display()
+    )
+)]
 async fn run_turn(
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
@@ -2324,6 +2343,13 @@ async fn drain_in_flight(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[instrument(
+    skip_all,
+    fields(
+        turn_id = %turn_context.sub_id,
+        model = %turn_context.client.get_model()
+    )
+)]
 async fn try_run_turn(
     router: Arc<ToolRouter>,
     sess: Arc<Session>,
@@ -2346,6 +2372,7 @@ async fn try_run_turn(
         .client
         .clone()
         .stream(prompt)
+        .instrument(info_span!("stream_request"))
         .or_cancel(&cancellation_token)
         .await??;
 
@@ -2360,8 +2387,22 @@ async fn try_run_turn(
     let mut needs_follow_up = false;
     let mut last_agent_message: Option<String> = None;
     let mut active_item: Option<TurnItem> = None;
+    let receiving_span = info_span!("receiving_stream");
     let outcome: CodexResult<TurnRunResult> = loop {
-        let event = match stream.next().or_cancel(&cancellation_token).await {
+        let handle_responses = info_span!(
+            parent: &receiving_span,
+            "handle_responses",
+            otel.name = field::Empty,
+            tool_name = field::Empty,
+            from = field::Empty,
+        );
+
+        let event = match stream
+            .next()
+            .instrument(info_span!(parent: &handle_responses, "receiving"))
+            .or_cancel(&cancellation_token)
+            .await
+        {
             Ok(event) => event,
             Err(codex_async_utils::CancelErr::Cancelled) => break Err(CodexErr::TurnAborted),
         };
@@ -2376,9 +2417,13 @@ async fn try_run_turn(
             }
         };
 
+        handle_responses.record("otel.name", responses_type(&event));
+
         match event {
             ResponseEvent::Created => {}
             ResponseEvent::OutputItemDone(item) => {
+                handle_responses.record("from", "output_item_done");
+
                 let previously_active_item = active_item.take();
                 let mut ctx = HandleOutputCtx {
                     sess: sess.clone(),
@@ -2387,8 +2432,13 @@ async fn try_run_turn(
                     cancellation_token: cancellation_token.child_token(),
                 };
 
-                let output_result =
-                    handle_output_item_done(&mut ctx, item, previously_active_item).await?;
+                if let ResponseItem::FunctionCall { name, .. } = &item {
+                    handle_responses.record("tool_name", name.as_str());
+                }
+
+                let output_result = handle_output_item_done(&mut ctx, item, previously_active_item)
+                    .instrument(handle_responses)
+                    .await?;
                 if let Some(tool_future) = output_result.tool_future {
                     in_flight.push_back(tool_future);
                 }
@@ -2398,6 +2448,11 @@ async fn try_run_turn(
                 needs_follow_up |= output_result.needs_follow_up;
             }
             ResponseEvent::OutputItemAdded(item) => {
+                handle_responses.record("from", "output_item_added");
+                if let ResponseItem::FunctionCall { name, .. } = &item {
+                    handle_responses.record("tool_name", name.as_str());
+                }
+
                 if let Some(turn_item) = handle_non_tool_response_item(&item).await {
                     let tracked_item = turn_item.clone();
                     sess.emit_turn_item_started(&turn_context, &turn_item).await;
@@ -2520,6 +2575,36 @@ pub(super) fn get_last_assistant_message_from_turn(responses: &[ResponseItem]) -
             None
         }
     })
+}
+
+fn responses_type(event: &ResponseEvent) -> String {
+    match event {
+        ResponseEvent::Created => "created".into(),
+        ResponseEvent::OutputItemDone(item) => responses_item_type(item),
+        ResponseEvent::OutputItemAdded(item) => responses_item_type(item),
+        ResponseEvent::Completed { .. } => "completed".into(),
+        ResponseEvent::OutputTextDelta(_) => "text_delta".into(),
+        ResponseEvent::ReasoningSummaryDelta { .. } => "reasoning_summary_delta".into(),
+        ResponseEvent::ReasoningContentDelta { .. } => "reasoning_content_delta".into(),
+        ResponseEvent::ReasoningSummaryPartAdded { .. } => "reasoning_summary_part_added".into(),
+        ResponseEvent::RateLimits(_) => "rate_limits".into(),
+    }
+}
+
+fn responses_item_type(item: &ResponseItem) -> String {
+    match item {
+        ResponseItem::Message { role, .. } => format!("message_from_{role}"),
+        ResponseItem::Reasoning { .. } => "reasoning".into(),
+        ResponseItem::LocalShellCall { .. } => "local_shell_call".into(),
+        ResponseItem::FunctionCall { .. } => "function_call".into(),
+        ResponseItem::FunctionCallOutput { .. } => "function_call_output".into(),
+        ResponseItem::CustomToolCall { .. } => "custom_tool_call".into(),
+        ResponseItem::CustomToolCallOutput { .. } => "custom_tool_call_output".into(),
+        ResponseItem::WebSearchCall { .. } => "web_search_call".into(),
+        ResponseItem::GhostSnapshot { .. } => "ghost_snapshot".into(),
+        ResponseItem::CompactionSummary { .. } => "compaction_summary".into(),
+        ResponseItem::Other => "other".into(),
+    }
 }
 
 #[cfg(test)]
@@ -2922,6 +3007,10 @@ mod tests {
         );
         let otel_event_manager =
             otel_event_manager(conversation_id, config.as_ref(), &model_family);
+        let otel_trace_manager = OtelTraceManager::new(
+            conversation_id,
+            session_configuration.session_source.clone(),
+        );
 
         let state = SessionState::new(session_configuration.clone());
 
@@ -2934,6 +3023,7 @@ mod tests {
             user_shell: Arc::new(default_user_shell()),
             show_raw_agent_reasoning: config.show_raw_agent_reasoning,
             auth_manager: auth_manager.clone(),
+            otel_trace_manager,
             otel_event_manager: otel_event_manager.clone(),
             models_manager,
             tool_approvals: Mutex::new(ApprovalStore::default()),
@@ -3008,6 +3098,10 @@ mod tests {
         );
         let otel_event_manager =
             otel_event_manager(conversation_id, config.as_ref(), &model_family);
+        let otel_trace_manager = OtelTraceManager::new(
+            conversation_id,
+            session_configuration.session_source.clone(),
+        );
 
         let state = SessionState::new(session_configuration.clone());
 
@@ -3020,6 +3114,7 @@ mod tests {
             user_shell: Arc::new(default_user_shell()),
             show_raw_agent_reasoning: config.show_raw_agent_reasoning,
             auth_manager: Arc::clone(&auth_manager),
+            otel_trace_manager,
             otel_event_manager: otel_event_manager.clone(),
             models_manager,
             tool_approvals: Mutex::new(ApprovalStore::default()),

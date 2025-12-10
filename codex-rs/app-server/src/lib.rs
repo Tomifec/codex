@@ -25,6 +25,7 @@ use tracing::error;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -103,6 +104,7 @@ pub async fn run_main(
     // control the log level with `RUST_LOG`.
     let stderr_fmt = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
         .with_filter(EnvFilter::from_default_env());
 
     let feedback_layer = tracing_subscriber::fmt::layer()
@@ -115,9 +117,20 @@ pub async fn run_main(
         .with(stderr_fmt)
         .with(feedback_layer)
         .with(otel.as_ref().map(|provider| {
-            OpenTelemetryTracingBridge::new(&provider.logger).with_filter(
-                tracing_subscriber::filter::filter_fn(codex_core::otel_init::codex_export_filter),
-            )
+            provider.logger.as_ref().map(|logger| {
+                OpenTelemetryTracingBridge::new(logger).with_filter(
+                    tracing_subscriber::filter::filter_fn(
+                        codex_core::otel_init::codex_export_filter,
+                    ),
+                )
+            })
+        }))
+        .with(otel.as_ref().map(|provider| {
+            provider.tracer.as_ref().map(|tracer| {
+                tracing_opentelemetry::layer()
+                    .with_tracer(tracer.clone())
+                    .with_filter(LevelFilter::INFO)
+            })
         }))
         .try_init();
 
