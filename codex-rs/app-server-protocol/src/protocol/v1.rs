@@ -293,6 +293,16 @@ pub struct GetAuthStatusResponse {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct SkillsListParams {}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillsListResponse {
+    pub skill_load_outcome: SkillLoadOutcomeInfo,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct GetUserAgentResponse {
     pub user_agent: String,
 }
@@ -450,8 +460,6 @@ pub struct SessionConfiguredNotification {
     #[ts(type = "number")]
     pub history_entry_count: usize,
     pub initial_messages: Option<Vec<EventMsg>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skill_load_outcome: Option<SkillLoadOutcomeInfo>,
     pub rollout_path: PathBuf,
 }
 

@@ -80,6 +80,8 @@ use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::SessionConfiguredNotification;
 use codex_app_server_protocol::SetDefaultModelParams;
 use codex_app_server_protocol::SetDefaultModelResponse;
+use codex_app_server_protocol::SkillsListParams;
+use codex_app_server_protocol::SkillsListResponse;
 use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadArchiveParams;
 use codex_app_server_protocol::ThreadArchiveResponse;
@@ -150,6 +152,7 @@ use codex_protocol::protocol::McpAuthStatus as CoreMcpAuthStatus;
 use codex_protocol::protocol::RateLimitSnapshot as CoreRateLimitSnapshot;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionMetaLine;
+use codex_protocol::protocol::SkillLoadOutcomeInfo;
 use codex_protocol::protocol::USER_MESSAGE_BEGIN;
 use codex_protocol::user_input::UserInput as CoreInputItem;
 use codex_rmcp_client::perform_oauth_login_return_url;
@@ -212,6 +215,7 @@ pub(crate) struct CodexMessageProcessor {
     pending_interrupts: PendingInterrupts,
     turn_summary_store: TurnSummaryStore,
     pending_fuzzy_searches: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    latest_skill_outcome: Arc<Mutex<Option<SkillLoadOutcomeInfo>>>,
     feedback: CodexFeedback,
 }
 
@@ -267,6 +271,7 @@ impl CodexMessageProcessor {
             pending_interrupts: Arc::new(Mutex::new(HashMap::new())),
             turn_summary_store: Arc::new(Mutex::new(HashMap::new())),
             pending_fuzzy_searches: Arc::new(Mutex::new(HashMap::new())),
+            latest_skill_outcome: Arc::new(Mutex::new(None)),
             feedback,
         }
     }
@@ -391,6 +396,9 @@ impl CodexMessageProcessor {
             }
             ClientRequest::ModelList { request_id, params } => {
                 self.list_models(request_id, params).await;
+            }
+            ClientRequest::SkillsList { request_id, params } => {
+                self.list_skills(request_id, params).await;
             }
             ClientRequest::McpServerOauthLogin { request_id, params } => {
                 self.mcp_server_oauth_login(request_id, params).await;
@@ -1300,6 +1308,8 @@ impl CodexMessageProcessor {
                     session_configured,
                     ..
                 } = conversation_id;
+                self.set_latest_skill_outcome(session_configured.skill_load_outcome.clone())
+                    .await;
                 let response = NewConversationResponse {
                     conversation_id,
                     model: session_configured.model,
@@ -1350,6 +1360,8 @@ impl CodexMessageProcessor {
                     session_configured,
                     ..
                 } = new_conv;
+                self.set_latest_skill_outcome(session_configured.skill_load_outcome.clone())
+                    .await;
                 let rollout_path = session_configured.rollout_path.clone();
                 let fallback_provider = self.config.model_provider_id.as_str();
 
@@ -1408,22 +1420,6 @@ impl CodexMessageProcessor {
                 let notif = ThreadStartedNotification { thread };
                 self.outgoing
                     .send_server_notification(ServerNotification::ThreadStarted(notif))
-                    .await;
-
-                // Emit SessionConfigured after ThreadStarted so clients already have conversation state.
-                self.outgoing
-                    .send_server_notification(ServerNotification::SessionConfigured(
-                        SessionConfiguredNotification {
-                            session_id: session_configured.session_id,
-                            model: session_configured.model.clone(),
-                            reasoning_effort: session_configured.reasoning_effort,
-                            history_log_id: session_configured.history_log_id,
-                            history_entry_count: session_configured.history_entry_count,
-                            initial_messages: session_configured.initial_messages.clone(),
-                            skill_load_outcome: session_configured.skill_load_outcome.clone(),
-                            rollout_path: session_configured.rollout_path.clone(),
-                        },
-                    ))
                     .await;
             }
             Err(err) => {
@@ -1955,6 +1951,31 @@ impl CodexMessageProcessor {
         self.outgoing.send_response(request_id, response).await;
     }
 
+    async fn list_skills(&self, request_id: RequestId, _params: SkillsListParams) {
+        if let Some(cached) = self.latest_skill_outcome.lock().await.clone() {
+            let response = SkillsListResponse {
+                skill_load_outcome: cached,
+            };
+            self.outgoing.send_response(request_id, response).await;
+            return;
+        }
+
+        let response = SkillsListResponse {
+            skill_load_outcome: self
+                .latest_skill_outcome
+                .lock()
+                .await
+                .clone()
+                .unwrap_or_default(),
+        };
+        self.outgoing.send_response(request_id, response).await;
+    }
+
+    async fn set_latest_skill_outcome(&self, outcome: Option<SkillLoadOutcomeInfo>) {
+        let mut guard = self.latest_skill_outcome.lock().await;
+        *guard = outcome;
+    }
+
     async fn mcp_server_oauth_login(
         &self,
         request_id: RequestId,
@@ -2289,6 +2310,8 @@ impl CodexMessageProcessor {
                 session_configured,
                 ..
             }) => {
+                self.set_latest_skill_outcome(session_configured.skill_load_outcome.clone())
+                    .await;
                 self.outgoing
                     .send_server_notification(ServerNotification::SessionConfigured(
                         SessionConfiguredNotification {
@@ -2298,7 +2321,6 @@ impl CodexMessageProcessor {
                             history_log_id: session_configured.history_log_id,
                             history_entry_count: session_configured.history_entry_count,
                             initial_messages: session_configured.initial_messages.clone(),
-                            skill_load_outcome: session_configured.skill_load_outcome.clone(),
                             rollout_path: session_configured.rollout_path.clone(),
                         },
                     ))

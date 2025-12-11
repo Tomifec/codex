@@ -138,6 +138,10 @@ client_request_definitions! {
         params: v2::ModelListParams,
         response: v2::ModelListResponse,
     },
+    SkillsList => "skills/list" {
+        params: v1::SkillsListParams,
+        response: v1::SkillsListResponse,
+    },
 
     McpServerOauthLogin => "mcpServer/oauth/login" {
         params: v2::McpServerOauthLoginParams,
