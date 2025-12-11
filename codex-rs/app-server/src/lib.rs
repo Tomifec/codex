@@ -12,6 +12,7 @@ use crate::message_processor::MessageProcessor;
 use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::OutgoingMessageSender;
 use codex_app_server_protocol::JSONRPCMessage;
+use codex_core::features::Feature;
 use codex_feedback::CodexFeedback;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
@@ -87,6 +88,12 @@ pub async fn run_main(
             .await
             .map_err(|e| {
                 std::io::Error::new(ErrorKind::InvalidData, format!("error loading config: {e}"))
+            })
+            .map(|config| {
+                // TODO: Always enabling Skills for IDE clients; remove once Skills is GA and defaults are finalized.
+                let mut config = config;
+                config.features.enable(Feature::Skills);
+                config
             })?;
 
     let feedback = CodexFeedback::new();

@@ -272,13 +272,16 @@ impl CodexMessageProcessor {
     }
 
     async fn load_latest_config(&self) -> Result<Config, JSONRPCErrorError> {
-        Config::load_with_cli_overrides(self.cli_overrides.clone(), ConfigOverrides::default())
-            .await
-            .map_err(|err| JSONRPCErrorError {
-                code: INTERNAL_ERROR_CODE,
-                message: format!("failed to reload config: {err}"),
-                data: None,
-            })
+        let mut config =
+            Config::load_with_cli_overrides(self.cli_overrides.clone(), ConfigOverrides::default())
+                .await
+                .map_err(|err| JSONRPCErrorError {
+                    code: INTERNAL_ERROR_CODE,
+                    message: format!("failed to reload config: {err}"),
+                    data: None,
+                })?;
+        config.features.enable(Feature::Skills);
+        Ok(config)
     }
 
     fn review_request_from_target(
@@ -1372,14 +1375,11 @@ impl CodexMessageProcessor {
                     }
                 };
 
-                let SessionConfiguredEvent {
-                    model,
-                    model_provider_id,
-                    cwd,
-                    approval_policy,
-                    sandbox_policy,
-                    ..
-                } = session_configured;
+                let model = session_configured.model.clone();
+                let model_provider_id = session_configured.model_provider_id.clone();
+                let cwd = session_configured.cwd.clone();
+                let approval_policy = session_configured.approval_policy;
+                let sandbox_policy = session_configured.sandbox_policy;
                 let response = ThreadStartResponse {
                     thread: thread.clone(),
                     model,
@@ -1408,6 +1408,22 @@ impl CodexMessageProcessor {
                 let notif = ThreadStartedNotification { thread };
                 self.outgoing
                     .send_server_notification(ServerNotification::ThreadStarted(notif))
+                    .await;
+
+                // Emit SessionConfigured after ThreadStarted so clients already have conversation state.
+                self.outgoing
+                    .send_server_notification(ServerNotification::SessionConfigured(
+                        SessionConfiguredNotification {
+                            session_id: session_configured.session_id,
+                            model: session_configured.model.clone(),
+                            reasoning_effort: session_configured.reasoning_effort,
+                            history_log_id: session_configured.history_log_id,
+                            history_entry_count: session_configured.history_entry_count,
+                            initial_messages: session_configured.initial_messages.clone(),
+                            skill_load_outcome: session_configured.skill_load_outcome.clone(),
+                            rollout_path: session_configured.rollout_path.clone(),
+                        },
+                    ))
                     .await;
             }
             Err(err) => {
@@ -2282,6 +2298,7 @@ impl CodexMessageProcessor {
                             history_log_id: session_configured.history_log_id,
                             history_entry_count: session_configured.history_entry_count,
                             initial_messages: session_configured.initial_messages.clone(),
+                            skill_load_outcome: session_configured.skill_load_outcome.clone(),
                             rollout_path: session_configured.rollout_path.clone(),
                         },
                     ))
@@ -3243,7 +3260,9 @@ async fn derive_config_from_params(
         .map(|(k, v)| (k, json_to_toml(v)))
         .collect();
 
-    Config::load_with_cli_overrides(cli_overrides, overrides).await
+    let mut config = Config::load_with_cli_overrides(cli_overrides, overrides).await?;
+    config.features.enable(Feature::Skills);
+    Ok(config)
 }
 
 async fn read_summary_from_rollout(

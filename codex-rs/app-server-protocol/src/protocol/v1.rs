@@ -15,6 +15,7 @@ use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SkillLoadOutcomeInfo;
 use codex_protocol::protocol::TurnAbortReason;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -449,6 +450,8 @@ pub struct SessionConfiguredNotification {
     #[ts(type = "number")]
     pub history_entry_count: usize,
     pub initial_messages: Option<Vec<EventMsg>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_load_outcome: Option<SkillLoadOutcomeInfo>,
     pub rollout_path: PathBuf,
 }
 
